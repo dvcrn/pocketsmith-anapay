@@ -8,6 +8,9 @@ import (
 	"net/http"
 )
 
+// baseURL is the ANA Pay (nanpy) REST API on the shared mkpst prepaid platform.
+const baseURL = "https://teikei1.api.mkpst.com"
+
 type Client struct{}
 
 func NewClient() *Client {
@@ -103,101 +106,128 @@ type TransactionResponse struct {
 	History []Transaction `json:"history"`
 }
 
-// Login authenticates with the ANA service
-func Login(anaWalletID, deviceID string) (*LoginResponse, error) {
-	url := "https://teikei1.api.mkpst.com/ana/accounts/login"
-	headers := map[string]string{
-		"Host":            "teikei1.api.mkpst.com",
+// requestHeaders mirror what the ANA Mileage 4.71.0 iOS app sends to the wallet
+// API. Accept-Encoding: gzip is added by net/http, which also decompresses.
+func requestHeaders(accessToken string) map[string]string {
+	h := map[string]string{
 		"Accept":          "application/json",
-		"User-Agent":      "ANAMileage/4.31.0 (jp.co.ana.anamile; build:4; iOS 18.1.0) Alamofire/5.9.1",
-		"Accept-Language": "ja-JP;q=1.0, en-AU;q=0.9, de-JP;q=0.8",
 		"Content-Type":    "application/json",
+		"Connection":      "keep-alive",
+		"User-Agent":      "ANAMileage/4.71.0 (iOS 27.2.0)",
+		"Accept-Language": "en-JP;q=1.0, ja-JP;q=0.9",
+	}
+	if accessToken != "" {
+		h["Authorization"] = "Bearer " + accessToken
+	}
+	return h
+}
+
+// doJSON performs a JSON request against the wallet API. An empty accessToken
+// sends no Authorization header. If out is non-nil the response body is decoded
+// into it; pass nil for endpoints that return no body.
+func doJSON(method, url, accessToken string, body any, out any) error {
+	var reader io.Reader
+	if body != nil {
+		jsonBody, err := json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("error marshaling request body: %w", err)
+		}
+		reader = bytes.NewReader(jsonBody)
 	}
 
+	req, err := http.NewRequest(method, url, reader)
+	if err != nil {
+		return fmt.Errorf("error creating request: %w", err)
+	}
+	for key, value := range requestHeaders(accessToken) {
+		req.Header.Set(key, value)
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("error making request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("error reading response body: %w", err)
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("unexpected status %d from %s %s: %s", resp.StatusCode, method, url, string(respBody))
+	}
+
+	if out != nil {
+		if err := json.Unmarshal(respBody, out); err != nil {
+			return fmt.Errorf("error unmarshaling response: %w", err)
+		}
+	}
+	return nil
+}
+
+// PINRequiredError is returned by Login when the wallet session was last held by
+// another device. The server has sent an SMS code, and the limited-scope
+// (w_account_auth) token in Login must be upgraded via ConfirmLoginPIN before
+// any read endpoint will accept it.
+type PINRequiredError struct {
+	Login *LoginResponse
+}
+
+func (e *PINRequiredError) Error() string {
+	return "ANA Pay login requires the SMS code sent to the registered phone (session was taken over by another device)"
+}
+
+// Login authenticates the wallet with its anaWalletId and the deviceId it is
+// bound to. Returns *PINRequiredError (check with errors.As) when the server
+// demands SMS verification.
+//
+// POST /ana/accounts/login
+func Login(anaWalletID, deviceID string) (*LoginResponse, error) {
 	body := map[string]string{
 		"anaWalletId": anaWalletID,
 		"deviceId":    deviceID,
 	}
-
-	jsonBody, err := json.Marshal(body)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling request body: %w", err)
+	var out LoginResponse
+	if err := doJSON("POST", baseURL+"/ana/accounts/login", "", body, &out); err != nil {
+		return nil, err
 	}
-
-	req, err := http.NewRequest("POST", url, bytes.NewReader(jsonBody))
-	if err != nil {
-		return nil, fmt.Errorf("error creating request: %w", err)
+	if out.LoginAuthID != "" {
+		return nil, &PINRequiredError{Login: &out}
 	}
-
-	for key, value := range headers {
-		req.Header.Set(key, value)
-	}
-
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("error making request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("error reading response body: %w", err)
-	}
-
-	var loginResp LoginResponse
-	if err := json.Unmarshal(respBody, &loginResp); err != nil {
-		return nil, fmt.Errorf("error unmarshaling response: %w", err)
-	}
-
-	return &loginResp, nil
+	return &out, nil
 }
 
-// GetAccounts retrieves account information
+// ConfirmLoginPIN exchanges the SMS code for a full-scope token, using the
+// loginAuthId and limited access token from a PIN-gated Login.
+//
+// POST /accounts/login/pin
+func ConfirmLoginPIN(pending *LoginResponse, authCode string) (*LoginResponse, error) {
+	body := map[string]string{
+		"authCode":    authCode,
+		"loginAuthId": pending.LoginAuthID,
+	}
+	var out LoginResponse
+	if err := doJSON("POST", baseURL+"/accounts/login/pin", pending.AccessToken, body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetAccounts retrieves account information, including the wallet balance.
+//
+// GET /accounts
 func GetAccounts(accessToken string) (*AccountInfo, error) {
-	url := "https://teikei1.api.mkpst.com/accounts?balanceReferenceFlag=1&nfcStatusReferenceFlag=1"
-	headers := map[string]string{
-		"Host":            "teikei1.api.mkpst.com",
-		"Accept":          "application/json",
-		"User-Agent":      "ANAMileage/4.31.0 (jp.co.ana.anamile; build:4; iOS 18.1.0) Alamofire/5.9.1",
-		"Authorization":   "Bearer " + accessToken,
-		"Accept-Language": "ja-JP;q=1.0, en-AU;q=0.9, de-JP;q=0.8",
-		"Content-Type":    "application/json",
+	var out AccountInfo
+	if err := doJSON("GET", baseURL+"/accounts?balanceReferenceFlag=1&nfcStatusReferenceFlag=1", accessToken, nil, &out); err != nil {
+		return nil, err
 	}
-
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("error creating request: %w", err)
-	}
-
-	for key, value := range headers {
-		req.Header.Set(key, value)
-	}
-
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("error making request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("error reading response body: %w", err)
-	}
-
-	// print body
-	fmt.Println(string(respBody))
-
-	var accountInfo AccountInfo
-	if err := json.Unmarshal(respBody, &accountInfo); err != nil {
-		return nil, fmt.Errorf("error unmarshaling response: %w", err)
-	}
-
-	return &accountInfo, nil
+	return &out, nil
 }
 
-// GetTransactions retrieves transaction history
+// GetTransactions retrieves one page of transaction history.
+//
+// GET /salesDetails
 func GetTransactions(accessToken string, pageNumber, pageSize int) ([]Transaction, error) {
 	if pageNumber == 0 {
 		pageNumber = 1
@@ -206,43 +236,10 @@ func GetTransactions(accessToken string, pageNumber, pageSize int) ([]Transactio
 		pageSize = 999
 	}
 
-	url := fmt.Sprintf("https://teikei1.api.mkpst.com/salesDetails?pageSize=%d&pageNumber=%d&historyType=&settlementType=",
-		pageSize, pageNumber)
-
-	headers := map[string]string{
-		"Host":            "teikei1.api.mkpst.com",
-		"Accept":          "application/json",
-		"User-Agent":      "ANAMileage/4.31.0 (jp.co.ana.anamile; build:4; iOS 18.1.0) Alamofire/5.9.1",
-		"Authorization":   "Bearer " + accessToken,
-		"Accept-Language": "ja-JP;q=1.0, en-AU;q=0.9, de-JP;q=0.8",
-		"Content-Type":    "application/json",
+	url := fmt.Sprintf("%s/salesDetails?pageSize=%d&pageNumber=%d&historyType=&settlementType=", baseURL, pageSize, pageNumber)
+	var out TransactionResponse
+	if err := doJSON("GET", url, accessToken, nil, &out); err != nil {
+		return nil, err
 	}
-
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("error creating request: %w", err)
-	}
-
-	for key, value := range headers {
-		req.Header.Set(key, value)
-	}
-
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("error making request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("error reading response body: %w", err)
-	}
-
-	var transResp TransactionResponse
-	if err := json.Unmarshal(respBody, &transResp); err != nil {
-		return nil, fmt.Errorf("error unmarshaling response: %w", err)
-	}
-
-	return transResp.History, nil
+	return out.History, nil
 }

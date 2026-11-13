@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -104,10 +106,29 @@ func findOrCreateAccount(ps *pocketsmith.Client, userID int, accountName string)
 	return account, nil
 }
 
+// confirmLoginPIN reads the SMS code from stdin. Unattended runs have no stdin
+// and fail here, since only the phone receives the code.
+func confirmLoginPIN(pending *anapay.LoginResponse) (*anapay.LoginResponse, error) {
+	fmt.Print("ANA Pay sent an SMS code to the registered phone. Enter code: ")
+	code, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return nil, fmt.Errorf("ANA Pay login requires an SMS code but none was entered: %w", err)
+	}
+	return anapay.ConfirmLoginPIN(pending, code)
+}
+
 func main() {
 	defer sentry.Flush(2 * time.Second)
 
 	config := getConfig()
+
+	walletPrefix := config.AnapayUsername
+	if len(walletPrefix) > 4 {
+		walletPrefix = walletPrefix[:4]
+	}
+	devicePrefix, _, _ := strings.Cut(config.AnapayPassword, "-")
+	fmt.Printf("ANA Pay walletId: %s…, deviceId: %s-…\n", walletPrefix, devicePrefix)
 
 	ps := pocketsmith.NewClient(config.PocketsmithToken)
 	res, err := ps.GetCurrentUser()
@@ -124,6 +145,10 @@ func main() {
 	}
 
 	loginResponse, err := anapay.Login(config.AnapayUsername, config.AnapayPassword)
+	var pinErr *anapay.PINRequiredError
+	if errors.As(err, &pinErr) {
+		loginResponse, err = confirmLoginPIN(pinErr.Login)
+	}
 	if err != nil {
 		sentry.CaptureException(err)
 		panic(err)
